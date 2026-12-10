@@ -1,25 +1,26 @@
 name: stochpb
+run-name: "run #${{ github.run_number }}"
 on:
   workflow_dispatch:
     inputs:
       coin:
-        description: "Coin, e.g. BCHUSDT"
+        description: "ONE coin, e.g. BTCUSDT"
         required: true
-        default: "BCHUSDT"
+        default: "BTCUSDT"
       tf:
-        description: "Timeframe: 1M, 1w, 1d, 4h, 1h, 15m, 5m or 1m"
+        description: "Timeframe(s), comma separated, max 3 per run. Example: 1d   or   1d,4h,1h"
         required: true
         default: "1d"
       label:
-        description: "private or public (only used in names and the timing table)"
+        description: "public or private (only used in names and the timing table)"
         required: true
         default: "public"
       only:
-        description: "Optional: run ONE spec only for a timing test, e.g. 0.5,0,0  (empty = all 74 specs)"
+        description: "Optional timing test: ONE spec as f1,f2,f3 e.g. 0.5,0,0 (empty = all 74 specs)"
         required: false
         default: ""
       hours:
-        description: "Time limit per job in hours (max 5.5)"
+        description: "Time limit per job in hours (keep 5.4; max 5.5)"
         required: false
         default: "5.4"
 
@@ -33,35 +34,52 @@ jobs:
       matrix: ${{ steps.m.outputs.matrix }}
     steps:
       - uses: actions/checkout@v4
-      - name: Decrypt source and build the spec list
+      - name: Check inputs, decrypt source, build the job list
         id: m
         env:
           KEY: ${{ secrets.STOCHPB_KEY }}
           ONLY: ${{ inputs.only }}
+          TFS: ${{ inputs.tf }}
+          COIN: ${{ inputs.coin }}
         run: |
           set +x
           [ -n "$KEY" ] || { echo "Secret STOCHPB_KEY is missing"; exit 1; }
+          echo "$COIN" | grep -Eq '^[A-Z0-9]+USDT$' || { echo "coin must be ONE coin like BTCUSDT (got: $COIN)"; exit 1; }
           mkdir -p "$RUNNER_TEMP/s" && cd "$RUNNER_TEMP/s"
           printf %s "$KEY" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 -o src.tgz -d "$GITHUB_WORKSPACE/src.tgz.gpg" 2>/dev/null || { echo "Decrypt failed (wrong key?)"; exit 1; }
           tar xzf src.tgz
-          if [ -n "$ONLY" ]; then M="[\"$ONLY\"]"; else M="$(python3 gen_specs.py)"; fi
-          echo "matrix=$M" >> "$GITHUB_OUTPUT"
-          echo "specs: $(echo "$M" | python3 -c 'import json,sys;print(len(json.load(sys.stdin)))')"
+          python3 - <<'PY'
+          import json, os, re, subprocess, sys
+          tfs = [t for t in re.split(r'[,\s\u060c]+', os.environ['TFS']) if t]
+          ok = ['1m','3m','5m','10m','15m','30m','45m','1h','2h','3h','4h','6h','8h','12h','1d','1w','1M']
+          bad = [t for t in tfs if t not in ok]
+          if not tfs or bad:
+              print('Unsupported or empty timeframe: %s. Supported now: %s' % (bad or tfs, ' '.join(ok)))
+              sys.exit(1)
+          only = os.environ.get('ONLY', '').strip()
+          specs = [only] if only else json.loads(subprocess.check_output(['python3', 'gen_specs.py']).decode())
+          inc = [{'tf': t, 'spec': s} for t in tfs for s in specs]
+          if len(inc) > 256:
+              print('%d jobs is more than the 256 limit; use at most 3 timeframes per run' % len(inc))
+              sys.exit(1)
+          open(os.environ['GITHUB_OUTPUT'], 'a').write('matrix=' + json.dumps({'include': inc}) + '\n')
+          print('jobs:', len(inc), 'timeframes:', ' '.join(tfs))
+          PY
       - name: Make sure the results release exists
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view results >/dev/null 2>&1 || gh release create results --title "encrypted results" --notes "AES-256 encrypted result files. Decrypt locally with tools/fetch_results.sh" --prerelease=false
+          gh release view results >/dev/null 2>&1 || gh release create results --title "encrypted results" --notes "AES-256 encrypted result files" --prerelease=false
 
   run:
     needs: setup
     runs-on: ubuntu-latest
+    name: job-${{ strategy.job-index }}
     timeout-minutes: 355
     strategy:
       fail-fast: false
       max-parallel: 20
-      matrix:
-        spec: ${{ fromJSON(needs.setup.outputs.matrix) }}
+      matrix: ${{ fromJSON(needs.setup.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
       - name: Install pypy3 and numpy
@@ -77,12 +95,12 @@ jobs:
           mkdir -p "$RUNNER_TEMP/s" && cd "$RUNNER_TEMP/s"
           printf %s "$KEY" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 -o src.tgz -d "$GITHUB_WORKSPACE/src.tgz.gpg" 2>/dev/null
           tar xzf src.tgz && rm -f src.tgz
-      - name: Run one spec
+      - name: Run one job
         id: run
         env:
           KEY: ${{ secrets.STOCHPB_KEY }}
           COIN: ${{ inputs.coin }}
-          TF: ${{ inputs.tf }}
+          TF: ${{ matrix.tf }}
           LABEL: ${{ inputs.label }}
           HOURS: ${{ inputs.hours }}
           SPEC: ${{ matrix.spec }}
