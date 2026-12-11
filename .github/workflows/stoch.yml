@@ -84,8 +84,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install pypy3 and numpy
         run: |
-          sudo apt-get update -qq >/dev/null
-          sudo apt-get install -y -qq pypy3 >/dev/null
+          for i in 1 2 3 4 5; do
+            if sudo apt-get update -qq >/dev/null 2>&1 && sudo apt-get install -y -qq pypy3 >/dev/null 2>&1; then break; fi
+            echo "apt retry $i"; sleep 20
+          done
+          command -v pypy3 >/dev/null || { echo "pypy3 could not be installed"; exit 1; }
           python3 -m pip install -q numpy >/dev/null 2>&1 || sudo apt-get install -y -qq python3-numpy >/dev/null
       - name: Decrypt source
         env:
@@ -107,13 +110,21 @@ jobs:
         run: |
           set +x
           cd "$RUNNER_TEMP/s"
-          bash job.sh
-          echo "name=$(cat result_name.txt 2>/dev/null)" >> "$GITHUB_OUTPUT"
-          [ -f timing.csv ] && { echo "### timing (label,coin,tf,f1,f2,f3,cpus,setup_s,compute_s,rc)"; echo '```'; cat timing.csv; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          RC=0; bash job.sh > job.out 2>&1 || RC=$?
+          sed -E 's/ f1=[^ ]+ f2=[^ ]+ f3=[^ ]+//' job.out | grep -E '^\[job\]' || true
+          [ "$RC" -eq 0 ] || { echo "job failed rc=$RC"; exit "$RC"; }
+          H="$(printf %s "$SPEC" | sha1sum | cut -c1-8)"
+          BIG="res_${TF}_${COIN}_${H}.tgz.gpg"; LIGHT="light_${TF}_${COIN}_${H}.tgz.gpg"
+          mv "$(cat result_name.txt)" "$BIG"
+          tar czf light.tgz $(ls StochPB_*_out/final_report_fa.txt StochPB_*_out/final_ranking.csv StochPB_*_out/baseline.csv StochPB_*_out/execution_summary.txt 2>/dev/null)
+          printf %s "$KEY" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --symmetric --cipher-algo AES256 --s2k-mode 3 --s2k-digest-algo SHA512 --s2k-count 65011712 -o "$LIGHT" light.tgz
+          echo "name=$BIG" >> "$GITHUB_OUTPUT"
+          echo "light=$LIGHT" >> "$GITHUB_OUTPUT"
+          [ -f timing.csv ] && { echo "### timing (label,coin,tf,cpus,setup_s,compute_s,rc)"; echo '```'; cut -d, -f1-3,7-10 timing.csv; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload encrypted result to the release
         if: steps.run.outputs.name != ''
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd "$RUNNER_TEMP/s"
-          gh release upload results "${{ steps.run.outputs.name }}" --clobber --repo "$GITHUB_REPOSITORY"
+          gh release upload results "${{ steps.run.outputs.name }}" "${{ steps.run.outputs.light }}" --clobber --repo "$GITHUB_REPOSITORY"
