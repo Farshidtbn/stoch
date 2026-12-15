@@ -1,5 +1,5 @@
 name: stochpb
-run-name: "run #${{ github.run_number }}"
+run-name: "stage ${{ inputs.stage }} part ${{ inputs.part }} #${{ github.run_number }}"
 on:
   workflow_dispatch:
     inputs:
@@ -7,18 +7,34 @@ on:
         description: "ONE coin, e.g. BTCUSDT"
         required: true
         default: "BTCUSDT"
-      tf:
-        description: "Timeframe(s), comma separated, max 3 per run. Example: 1d   or   1d,4h,1h"
+      queue:
+        description: "Timeframes in the order to process, comma separated. Example: 1d   or   1d,4h,1h,15m"
         required: true
         default: "1d"
-      label:
-        description: "public or private (only used in names and the timing table)"
+      stage:
+        description: "Start at stage 1 (baseline + 73 filters), 2 (fine values), 3 (combinations) or 4 (old percent filter modes)"
         required: true
-        default: "public"
-      only:
-        description: "Optional: ONE spec as f1,f2,f3 e.g. 0.5,0,0 (empty = baseline + all 73 filter specs). Needs the baseline to exist already."
+        default: "1"
+      part:
+        description: "Part number inside stage 3 (0 = first). Leave 0."
+        required: true
+        default: "0"
+      topk:
+        description: "Stage 3 only: use only the best K values per filter (empty = all, which can mean thousands of jobs)"
         required: false
         default: ""
+      auto:
+        description: "true = after this step start the next step by itself until the whole queue is finished"
+        required: true
+        default: "true"
+      only:
+        description: "Test only (stage 1): ONE spec f1,f2,f3 e.g. 0.5,0,0 ; 0,0,0 = baseline only. Stops the chain."
+        required: false
+        default: ""
+      label:
+        description: "public or private (names only)"
+        required: true
+        default: "public"
       hours:
         description: "Time limit per job in hours (keep 5.4; max 5.5)"
         required: false
@@ -26,6 +42,7 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
 jobs:
   setup:
@@ -35,14 +52,22 @@ jobs:
       has_run: ${{ steps.m.outputs.has_run }}
       base_matrix: ${{ steps.m.outputs.base_matrix }}
       run_matrix: ${{ steps.m.outputs.run_matrix }}
+      parts: ${{ steps.m.outputs.parts }}
+      restq: ${{ steps.m.outputs.restq }}
+      tag: ${{ steps.m.outputs.tag }}
+      s1tag: ${{ steps.m.outputs.s1tag }}
     steps:
       - uses: actions/checkout@v4
-      - name: Check inputs, decrypt source, build the job lists
+      - name: Check inputs, decrypt source, plan this step
         id: m
         env:
           KEY: ${{ secrets.STOCHPB_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          QUEUE: ${{ inputs.queue }}
+          STAGE: ${{ inputs.stage }}
+          PART: ${{ inputs.part }}
+          TOPK: ${{ inputs.topk }}
           ONLY: ${{ inputs.only }}
-          TFS: ${{ inputs.tf }}
           COIN: ${{ inputs.coin }}
         run: |
           set +x
@@ -51,39 +76,23 @@ jobs:
           mkdir -p "$RUNNER_TEMP/s" && cd "$RUNNER_TEMP/s"
           printf %s "$KEY" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 -o src.tgz -d "$GITHUB_WORKSPACE/src.tgz.gpg" 2>/dev/null || { echo "Decrypt failed (wrong key?)"; exit 1; }
           tar xzf src.tgz
-          python3 - <<'PY'
-          import json, os, re, subprocess, sys
-          tfs = [t for t in re.split(r'[,\s\u060c]+', os.environ['TFS']) if t]
-          ok = ['1m','3m','5m','10m','15m','30m','45m','1h','2h','3h','4h','6h','8h','12h','1d','1w','1M']
-          bad = [t for t in tfs if t not in ok]
-          if not tfs or bad:
-              print('Unsupported or empty timeframe: %s. Supported now: %s' % (bad or tfs, ' '.join(ok)))
-              sys.exit(1)
-          only = os.environ.get('ONLY', '').strip()
-          allspecs = json.loads(subprocess.check_output(['python3', 'gen_specs.py']).decode())
-          if only:
-              run_specs = [] if only == '0,0,0' else [only]
-              do_base = (only == '0,0,0')
-          else:
-              run_specs = [s for s in allspecs if s != '0,0,0']
-              do_base = True
-          base_inc = [{'tf': t} for t in tfs] if do_base else []
-          run_inc = [{'tf': t, 'spec': s} for t in tfs for s in run_specs]
-          if len(run_inc) > 256:
-              print('%d jobs is more than the 256 limit; use at most 3 timeframes per run' % len(run_inc))
-              sys.exit(1)
-          out = open(os.environ['GITHUB_OUTPUT'], 'a')
-          out.write('do_base=%s\n' % ('true' if base_inc else 'false'))
-          out.write('has_run=%s\n' % ('true' if run_inc else 'false'))
-          out.write('base_matrix=' + json.dumps({'include': base_inc}) + '\n')
-          out.write('run_matrix=' + json.dumps({'include': run_inc}) + '\n')
-          print('baseline jobs:', len(base_inc), ' filter jobs:', len(run_inc), ' timeframes:', ' '.join(tfs))
-          PY
-      - name: Make sure the results release exists
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release view results >/dev/null 2>&1 || gh release create results --title "encrypted results" --notes "AES-256 encrypted result files" --prerelease=false
+          export DONEFILE="$RUNNER_TEMP/done.txt" LIGHTDIR="$RUNNER_TEMP/plan"
+          TAG="$(python3 mkplan.py --tag)" || exit 1
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" --notes "encrypted results" --prerelease=false
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' > "$DONEFILE" || : > "$DONEFILE"
+          TFCUR="${TAG#r-*-}"; TFCUR="${TFCUR%%-s*}"
+          S1="r-${COIN,,}-${TFCUR}-s1-p0"; S2="r-${COIN,,}-${TFCUR}-s2-p0"
+          mkdir -p "$LIGHTDIR" "$RUNNER_TEMP/lt"
+          if [ "$STAGE" = "2" ] || [ "$STAGE" = "3" ]; then
+            TAGS="$S1"; [ "$STAGE" = "3" ] && TAGS="$S1 $S2"
+            for T in $TAGS; do gh release download "$T" --repo "$GITHUB_REPOSITORY" --pattern 'light_*' --dir "$RUNNER_TEMP/lt" --clobber 2>/dev/null || echo "no light files in $T"; done
+            n=0; for f in "$RUNNER_TEMP"/lt/light_*; do [ -f "$f" ] || continue
+              printf %s "$KEY" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 -o "$RUNNER_TEMP/l.tgz" -d "$f" 2>/dev/null && tar xzf "$RUNNER_TEMP/l.tgz" -C "$LIGHTDIR" && n=$((n+1))
+            done
+            echo "stage-1/2 results read: $n"
+            [ "$n" -gt 0 ] || { echo "no earlier results found: run stage 1 first"; exit 1; }
+          fi
+          python3 mkplan.py
 
   base:
     needs: setup
@@ -148,7 +157,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd "$RUNNER_TEMP/s"
-          gh release upload results "${{ steps.run.outputs.name }}" "${{ steps.run.outputs.light }}" "${{ steps.run.outputs.base }}" --clobber --repo "$GITHUB_REPOSITORY"
+          gh release upload "${{ needs.setup.outputs.tag }}" "${{ steps.run.outputs.name }}" "${{ steps.run.outputs.light }}" "${{ steps.run.outputs.base }}" --clobber --repo "$GITHUB_REPOSITORY"
 
   run:
     needs: [setup, base]
@@ -178,16 +187,17 @@ jobs:
           mkdir -p "$RUNNER_TEMP/s" && cd "$RUNNER_TEMP/s"
           printf %s "$KEY" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 -o src.tgz -d "$GITHUB_WORKSPACE/src.tgz.gpg" 2>/dev/null
           tar xzf src.tgz && rm -f src.tgz
-      - name: Get the baseline file (needed to compute the improvement over baseline)
+      - name: Get the baseline file
         env:
           KEY: ${{ secrets.STOCHPB_KEY }}
           GH_TOKEN: ${{ github.token }}
           COIN: ${{ inputs.coin }}
           TF: ${{ matrix.tf }}
+          S1TAG: ${{ needs.setup.outputs.s1tag }}
         run: |
           set +x
           cd "$RUNNER_TEMP"
-          gh release download results --repo "$GITHUB_REPOSITORY" --pattern "basefile_${TF}_${COIN}.tgz.gpg" --dir "$RUNNER_TEMP" --clobber || { echo "baseline file for this timeframe is missing: run the baseline first (leave the 'only' field empty or use 0,0,0)"; exit 1; }
+          gh release download "$S1TAG" --repo "$GITHUB_REPOSITORY" --pattern "basefile_${TF}_${COIN}.tgz.gpg" --dir "$RUNNER_TEMP" --clobber || { echo "baseline file is missing: run stage 1 first"; exit 1; }
           printf %s "$KEY" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 -o b.tgz -d "basefile_${TF}_${COIN}.tgz.gpg" 2>/dev/null || { echo "baseline file cannot be decrypted"; exit 1; }
           tar xzf b.tgz -C "$RUNNER_TEMP/s" && rm -f b.tgz
       - name: Run one job
@@ -219,4 +229,35 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd "$RUNNER_TEMP/s"
-          gh release upload results "${{ steps.run.outputs.name }}" "${{ steps.run.outputs.light }}" --clobber --repo "$GITHUB_REPOSITORY"
+          gh release upload "${{ needs.setup.outputs.tag }}" "${{ steps.run.outputs.name }}" "${{ steps.run.outputs.light }}" --clobber --repo "$GITHUB_REPOSITORY"
+
+  next:
+    needs: [setup, base, run]
+    if: ${{ !cancelled() && inputs.auto == 'true' && inputs.only == '' && needs.setup.result == 'success' && (needs.base.result == 'success' || needs.base.result == 'skipped') && (needs.run.result == 'success' || needs.run.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Start the next step
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COIN: ${{ inputs.coin }}
+          QUEUE: ${{ inputs.queue }}
+          STAGE: ${{ inputs.stage }}
+          PART: ${{ inputs.part }}
+          TOPK: ${{ inputs.topk }}
+          LABEL: ${{ inputs.label }}
+          HOURS: ${{ inputs.hours }}
+          PARTS: ${{ needs.setup.outputs.parts }}
+          REST: ${{ needs.setup.outputs.restq }}
+        run: |
+          set -e
+          NQ="$QUEUE"; NP=0
+          case "$STAGE" in
+            1) NS=2 ;;
+            2) NS=3 ;;
+            3) if [ $((PART + 1)) -lt "$PARTS" ]; then NS=3; NP=$((PART + 1)); else NS=4; fi ;;
+            4) if [ -z "$REST" ]; then echo "ALL DONE: the whole queue is finished"; exit 0; fi; NS=1; NQ="$REST" ;;
+            *) echo "bad stage"; exit 1 ;;
+          esac
+          WF="$(basename "${GITHUB_WORKFLOW_REF%%@*}")"
+          echo "next: stage $NS part $NP queue $NQ"
+          gh workflow run "$WF" --repo "$GITHUB_REPOSITORY" -f coin="$COIN" -f queue="$NQ" -f stage="$NS" -f part="$NP" -f topk="$TOPK" -f label="$LABEL" -f hours="$HOURS" -f auto=true
