@@ -122,42 +122,24 @@ jobs:
           mkdir -p "$RUNNER_TEMP/s" && cd "$RUNNER_TEMP/s"
           printf %s "$KEY" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 -o src.tgz -d "$GITHUB_WORKSPACE/src.tgz.gpg" 2>/dev/null
           tar xzf src.tgz && rm -f src.tgz
-      - name: Run one job
+      - name: Run the specs of this job
         id: run
         env:
           KEY: ${{ secrets.STOCHPB_KEY }}
+          GH_TOKEN: ${{ github.token }}
           COIN: ${{ inputs.coin }}
           TF: ${{ matrix.tf }}
           LABEL: ${{ inputs.label }}
           HOURS: ${{ inputs.hours }}
-          SPEC: "0,0,0"
+          SPECS: ${{ matrix.specs }}
+          TAG: ${{ needs.setup.outputs.tag }}
         run: |
           set +x
           cd "$RUNNER_TEMP/s"
           RC=0; bash job.sh > job.out 2>&1 || RC=$?
-          sed -E 's/ f1=[^ ]+ f2=[^ ]+ f3=[^ ]+//' job.out | grep -E '^\[job\]' || true
-          [ "$RC" -eq 0 ] || { echo "job failed rc=$RC"; exit "$RC"; }
-          H="$(printf %s "$SPEC" | sha1sum | cut -c1-8)"
-          BIG="res_${TF}_${COIN}_${H}.tgz.gpg"; LIGHT="light_${TF}_${COIN}_${H}.tgz.gpg"
-          mv "$(cat result_name.txt)" "$BIG"
-          tar czf light.tgz $(ls StochPB_*_out/final_report_fa.txt StochPB_*_out/final_ranking.csv StochPB_*_out/baseline.csv StochPB_*_out/execution_summary.txt StochPB_*_out/msfo_delta.json 2>/dev/null)
-          printf %s "$KEY" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --symmetric --cipher-algo AES256 --s2k-mode 3 --s2k-digest-algo SHA512 --s2k-count 65011712 -o "$LIGHT" light.tgz
-          echo "name=$BIG" >> "$GITHUB_OUTPUT"
-          echo "light=$LIGHT" >> "$GITHUB_OUTPUT"
-          D=""; for d in StochPB_${COIN}*_out; do [ -f "$d/net_by_combo.bin.gz" ] && { D="$d"; break; }; done
-          [ -n "$D" ] || { echo "baseline file was not produced"; exit 1; }
-          tar czf base.tgz "$D/net_by_combo.bin.gz"
-          BASEF="basefile_${TF}_${COIN}.tgz.gpg"
-          printf %s "$KEY" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --symmetric --cipher-algo AES256 --s2k-mode 3 --s2k-digest-algo SHA512 --s2k-count 65011712 -o "$BASEF" base.tgz
-          echo "base=$BASEF" >> "$GITHUB_OUTPUT"
-          [ -f timing.csv ] && { echo "### timing (label,coin,tf,cpus,setup_s,compute_s,rc)"; echo '```'; cut -d, -f1-3,7-10 timing.csv; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-      - name: Upload encrypted results to the release
-        if: steps.run.outputs.name != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          cd "$RUNNER_TEMP/s"
-          gh release upload "${{ needs.setup.outputs.tag }}" "${{ steps.run.outputs.name }}" "${{ steps.run.outputs.light }}" "${{ steps.run.outputs.base }}" --clobber --repo "$GITHUB_REPOSITORY"
+          grep -E '^\[job\]' job.out || true
+          if [ -f timing_all.csv ]; then { echo "### timing (label,coin,tf,cpus,setup_s,spec_s,rc)"; echo '```'; cat timing_all.csv; echo '```'; } >> "$GITHUB_STEP_SUMMARY"; fi
+          exit "$RC"
 
   run:
     needs: [setup, base]
@@ -200,36 +182,24 @@ jobs:
           gh release download "$S1TAG" --repo "$GITHUB_REPOSITORY" --pattern "basefile_${TF}_${COIN}.tgz.gpg" --dir "$RUNNER_TEMP" --clobber || { echo "baseline file is missing: run stage 1 first"; exit 1; }
           printf %s "$KEY" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 -o b.tgz -d "basefile_${TF}_${COIN}.tgz.gpg" 2>/dev/null || { echo "baseline file cannot be decrypted"; exit 1; }
           tar xzf b.tgz -C "$RUNNER_TEMP/s" && rm -f b.tgz
-      - name: Run one job
+      - name: Run the specs of this job
         id: run
         env:
           KEY: ${{ secrets.STOCHPB_KEY }}
+          GH_TOKEN: ${{ github.token }}
           COIN: ${{ inputs.coin }}
           TF: ${{ matrix.tf }}
           LABEL: ${{ inputs.label }}
           HOURS: ${{ inputs.hours }}
-          SPEC: "${{ matrix.spec }}"
+          SPECS: ${{ matrix.specs }}
+          TAG: ${{ needs.setup.outputs.tag }}
         run: |
           set +x
           cd "$RUNNER_TEMP/s"
           RC=0; bash job.sh > job.out 2>&1 || RC=$?
-          sed -E 's/ f1=[^ ]+ f2=[^ ]+ f3=[^ ]+//' job.out | grep -E '^\[job\]' || true
-          [ "$RC" -eq 0 ] || { echo "job failed rc=$RC"; exit "$RC"; }
-          H="$(printf %s "$SPEC" | sha1sum | cut -c1-8)"
-          BIG="res_${TF}_${COIN}_${H}.tgz.gpg"; LIGHT="light_${TF}_${COIN}_${H}.tgz.gpg"
-          mv "$(cat result_name.txt)" "$BIG"
-          tar czf light.tgz $(ls StochPB_*_out/final_report_fa.txt StochPB_*_out/final_ranking.csv StochPB_*_out/baseline.csv StochPB_*_out/execution_summary.txt StochPB_*_out/msfo_delta.json 2>/dev/null)
-          printf %s "$KEY" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --symmetric --cipher-algo AES256 --s2k-mode 3 --s2k-digest-algo SHA512 --s2k-count 65011712 -o "$LIGHT" light.tgz
-          echo "name=$BIG" >> "$GITHUB_OUTPUT"
-          echo "light=$LIGHT" >> "$GITHUB_OUTPUT"
-          [ -f timing.csv ] && { echo "### timing (label,coin,tf,cpus,setup_s,compute_s,rc)"; echo '```'; cut -d, -f1-3,7-10 timing.csv; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-      - name: Upload encrypted results to the release
-        if: steps.run.outputs.name != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          cd "$RUNNER_TEMP/s"
-          gh release upload "${{ needs.setup.outputs.tag }}" "${{ steps.run.outputs.name }}" "${{ steps.run.outputs.light }}" --clobber --repo "$GITHUB_REPOSITORY"
+          grep -E '^\[job\]' job.out || true
+          if [ -f timing_all.csv ]; then { echo "### timing (label,coin,tf,cpus,setup_s,spec_s,rc)"; echo '```'; cat timing_all.csv; echo '```'; } >> "$GITHUB_STEP_SUMMARY"; fi
+          exit "$RC"
 
   next:
     needs: [setup, base, run]
